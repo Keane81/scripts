@@ -63,3 +63,9 @@ fastlane/test_output
 
 # Local script configs with private links
 *.config
+
+# macOS
+.DS_Store
+
+# Personal Focus mode logs
+show-focus-time/logs/
