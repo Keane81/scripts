@@ -1,6 +1,6 @@
 # my-day
 
-Prints **today's events** from an ICS calendar as a list: time, title, location, and meeting link. All-day events come first, the rest are sorted by start time. Times are shown in your Mac's time zone.
+Prints **today's events** from Outlook Exchange Web Services (EWS) or an ICS calendar. It shows the time, title, location, and meeting link. All-day events come first, the rest are sorted by start time. Times are shown in your Mac's time zone.
 
 Markers: ✅ finished, 🔴 in progress, 🕒 upcoming, 🗓 all day.
 
@@ -8,11 +8,13 @@ Markers: ✅ finished, 🔴 in progress, 🕒 upcoming, 🗓 all day.
 
 | File | Role |
 |------|------|
-| `show-today-events.swift` | Raycast-ready Swift script, shown in Raycast as **`my-day`**. **No arguments** are needed: it reads the calendar link from the config file. |
+| `show-today-events.swift` | Raycast-ready Swift script, shown in Raycast as **`my-day`**. It reads the calendar source from the config file. |
 
 ## Meeting links
 
-The link (🔗) is taken from the first of these that has one:
+For Outlook EWS, links come from the event location or from KTalk and Zoom links in its description.
+
+For ICS, the link (🔗) is taken from the first of these that has one:
 
 1. Conference fields (`CONFERENCE`, `X-GOOGLE-CONFERENCE`, `X-MICROSOFT-SKYPETEAMSMEETINGURL`).
 2. The event location.
@@ -21,6 +23,25 @@ The link (🔗) is taken from the first of these that has one:
 5. Any other link in the `URL` field.
 
 ## Setup
+
+### Outlook EWS
+
+In `show-today-events.config` next to the script, add the HTTPS EWS endpoint and your domain login.
+
+```
+EWS_URL=<HTTPS EWS endpoint>
+EWS_USER=<AD domain>\<username>
+```
+
+Store your password in macOS Keychain. Use the same login as in `EWS_USER`. The command prompts for your password.
+
+```bash
+/usr/bin/security add-generic-password -a '<AD domain>\<username>' -s 'show-today-events EWS' -U -w
+```
+
+EWS uses NTLM and takes precedence over `CALENDAR_URL`. The `ICS_URL` environment variable can still select an ICS source for a single run.
+
+### ICS
 
 Create `show-today-events.config` next to the script with this line:
 
@@ -59,7 +80,7 @@ This file follows the [Raycast Script Commands](https://github.com/raycast/scrip
 1. Open Raycast → **Extensions** → **Script Commands** → **Script Directories**, and add the folder that contains `show-today-events`.
 2. Run **`my-day`** from Raycast's root search. Output uses **full output** mode.
 
-The calendar is downloaded on every run. If the server answers with a 5xx error, the script tries up to three times.
+The script fetches the calendar on every run. For ICS downloads, it retries a 5xx response up to two times.
 
 ## Limitations
 

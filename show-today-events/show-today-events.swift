@@ -10,14 +10,13 @@
 // @raycast.packageName Tools
 
 // Documentation:
-// @raycast.description Shows today's events from an ICS calendar
+// @raycast.description Shows today's events from Outlook or an ICS calendar
 // @raycast.author Andrey Matveev
 
 import Foundation
 
-// The config file lies next to the script and holds the calendar link as CALENDAR_URL=...
 let configName = "show-today-events.config"
-let configKey = "CALENDAR_URL"
+let ewsKeychainService = "show-today-events EWS"
 let configPath = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath()
     .deletingLastPathComponent().appendingPathComponent(configName).path
 
@@ -30,21 +29,19 @@ var warnings = Set<String>()
 
 // MARK: - Loading
 
-func readSource() -> String {
-    if let value = ProcessInfo.processInfo.environment["ICS_URL"], !value.isEmpty {
-        return value
-    }
+func readSettings() -> [String: String] {
     let text = (try? String(contentsOfFile: configPath, encoding: .utf8)) ?? ""
+    var settings: [String: String] = [:]
     for line in text.components(separatedBy: .newlines) {
         // Split at the first "=" only: the link may contain more of them.
         let pair = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map {
             $0.trimmingCharacters(in: .whitespaces)
         }
-        guard pair.count == 2, pair[0] == configKey else { continue }
+        guard pair.count == 2, settings[pair[0]] == nil else { continue }
         let value = pair[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-        if !value.isEmpty { return value }
+        if !value.isEmpty { settings[pair[0]] = value }
     }
-    fail("No calendar link. Add the line \(configKey)=<link> to \(configPath)")
+    return settings
 }
 
 func download(_ source: String) -> Data {
@@ -491,6 +488,180 @@ struct Occurrence {
     let allDay: Bool
 }
 
+// MARK: - Exchange Web Services
+
+struct EWSError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+func commandOutput(_ path: String, _ arguments: [String], input: Data? = nil) throws -> (Data, Int32) {
+    let process = Process()
+    let output = Pipe()
+    let inputPipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    process.standardInput = input == nil ? FileHandle.nullDevice : inputPipe
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    if let input = input {
+        let writer = inputPipe.fileHandleForWriting
+        defer { try? writer.close() }
+        try writer.write(contentsOf: input)
+    }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return (data, process.terminationStatus)
+}
+
+struct ExchangeCalendar {
+    let endpoint: URL
+    let credentials: String
+
+    init(url: String, user: String) throws {
+        guard let endpoint = URL(string: url), endpoint.scheme == "https",
+              endpoint.host != nil, endpoint.user == nil, endpoint.password == nil else {
+            throw EWSError(message: "EWS_URL must be an HTTPS URL without credentials")
+        }
+        let (data, status) = try commandOutput("/usr/bin/security", [
+            "find-generic-password", "-s", ewsKeychainService, "-a", user, "-w"
+        ])
+        guard status == 0, var password = String(data: data, encoding: .utf8) else {
+            throw EWSError(message: "Cannot read the EWS password from Keychain (\(ewsKeychainService))")
+        }
+        if password.hasSuffix("\n") { password.removeLast() }
+        guard !password.isEmpty else { throw EWSError(message: "The EWS password in Keychain is empty") }
+        self.endpoint = endpoint
+        self.credentials = "\(user):\(password)"
+    }
+
+    private func request(_ body: String) throws -> XMLDocument {
+        // Send both the credentials and the SOAP body through stdin, out of the process arguments.
+        func curlValue(_ value: String) -> String {
+            "\"" + value.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\r", with: "\\r")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\t", with: "\\t") + "\""
+        }
+        let envelope = """
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+                    xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+                    xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+          <s:Header><t:RequestServerVersion Version="Exchange2016"/></s:Header>
+          <s:Body>\(body)</s:Body>
+        </s:Envelope>
+        """
+        let config = "user = \(curlValue(credentials))\ndata-binary = \(curlValue(envelope))\n"
+        let (data, status) = try commandOutput("/usr/bin/curl", [
+            "-q", "--silent", "--max-time", "25", "--http1.1", "--ntlm",
+            "--header", "Content-Type: text/xml; charset=utf-8", "--write-out", "\n%{http_code}",
+            "--url", endpoint.absoluteString, "--config", "-"
+        ], input: Data(config.utf8))
+        guard status == 0, let separator = data.lastIndex(of: 10) else {
+            throw EWSError(message: "EWS connection failed (curl \(status))")
+        }
+        let http = String(decoding: data.dropFirst(separator + 1), as: UTF8.self)
+        guard http == "200" else { throw EWSError(message: "EWS returned HTTP \(http)") }
+        return try XMLDocument(data: Data(data[..<separator]), options: [.nodeLoadExternalEntitiesNever])
+    }
+
+    func occurrences(dayStart: Date, dayEnd: Date) throws -> [Occurrence] {
+        let dates = ISO8601DateFormatter()
+        let fractionalDates = ISO8601DateFormatter()
+        fractionalDates.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let response = try request("""
+        <m:FindItem Traversal="Shallow">
+          <m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>
+            <t:FieldURI FieldURI="item:Subject"/>
+            <t:FieldURI FieldURI="calendar:Start"/>
+            <t:FieldURI FieldURI="calendar:End"/>
+            <t:FieldURI FieldURI="calendar:Location"/>
+            <t:FieldURI FieldURI="calendar:IsAllDayEvent"/>
+            <t:FieldURI FieldURI="calendar:IsCancelled"/>
+          </t:AdditionalProperties></m:ItemShape>
+          <m:CalendarView MaxEntriesReturned="1000" StartDate="\(dates.string(from: dayStart))"
+                          EndDate="\(dates.string(from: dayEnd))"/>
+          <m:ParentFolderIds><t:DistinguishedFolderId Id="calendar"/></m:ParentFolderIds>
+        </m:FindItem>
+        """)
+        let code = try response.nodes(forXPath: "//*[local-name()='ResponseCode']").first?.stringValue
+        guard code == "NoError",
+              let folder = try response.nodes(forXPath: "//*[local-name()='RootFolder']").first as? XMLElement else {
+            throw EWSError(message: "EWS could not read the calendar (\(code ?? "invalid response"))")
+        }
+        guard folder.attribute(forName: "IncludesLastItemInRange")?.stringValue == "true" else {
+            throw EWSError(message: "EWS returned an incomplete calendar view")
+        }
+        let items = try folder.nodes(forXPath: "./*[local-name()='Items']/*[local-name()='CalendarItem']")
+            .compactMap { $0 as? XMLElement }
+        let appointments = items.filter { value("IsCancelled", in: $0) != "true" }
+        let needBody = appointments.filter { webLinks(value("Location", in: $0)).isEmpty }
+        var bodies: [String: String] = [:]
+        do {
+            bodies = try descriptions(for: needBody)
+        } catch {
+            warnings.insert("EWS meeting descriptions could not be loaded")
+        }
+        return appointments.compactMap { item in
+            let rawStart = value("Start", in: item)
+            let rawEnd = value("End", in: item)
+            guard let start = dates.date(from: rawStart) ?? fractionalDates.date(from: rawStart),
+                  let end = dates.date(from: rawEnd) ?? fractionalDates.date(from: rawEnd),
+                  start < dayEnd, end > dayStart || start >= dayStart else { return nil }
+            let title = value("Subject", in: item)
+            let location = value("Location", in: item)
+            let body = (bodies[itemID(item) ?? ""] ?? "").replacingOccurrences(of: "&amp;", with: "&")
+            let link = webLinks(location).first ?? webLinks(body).first(where: isCallLink)
+            return Occurrence(title: title.isEmpty ? "(no title)" : title, location: location,
+                              link: link?.absoluteString, start: start, end: end,
+                              allDay: value("IsAllDayEvent", in: item) == "true")
+        }
+    }
+
+    private func value(_ name: String, in item: XMLElement) -> String {
+        item.children?.first { $0.localName == name }?.stringValue ?? ""
+    }
+
+    private func itemID(_ item: XMLElement) -> String? {
+        let element = item.children?.first { $0.localName == "ItemId" } as? XMLElement
+        return element?.attribute(forName: "Id")?.stringValue
+    }
+
+    private func descriptions(for items: [XMLElement]) throws -> [String: String] {
+        let ids = items.compactMap(itemID)
+        var result: [String: String] = [:]
+        for offset in stride(from: 0, to: ids.count, by: 50) {
+            let itemIDs = ids[offset..<min(offset + 50, ids.count)].map { id in
+                let element = XMLElement(name: "t:ItemId")
+                if let attribute = XMLNode.attribute(withName: "Id", stringValue: id) as? XMLNode {
+                    element.addAttribute(attribute)
+                }
+                return element.xmlString
+            }.joined()
+            let response = try request("""
+            <m:GetItem>
+              <m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>HTML</t:BodyType>
+                <t:AdditionalProperties><t:FieldURI FieldURI="item:Body"/></t:AdditionalProperties>
+              </m:ItemShape>
+              <m:ItemIds>\(itemIDs)</m:ItemIds>
+            </m:GetItem>
+            """)
+            let codes = try response.nodes(forXPath: "//*[local-name()='ResponseCode']").compactMap(\.stringValue)
+            if codes.isEmpty || codes.contains(where: { $0 != "NoError" }) {
+                warnings.insert("Some EWS meeting descriptions could not be loaded")
+            }
+            for case let item as XMLElement in try response.nodes(forXPath: "//*[local-name()='CalendarItem']") {
+                if let id = itemID(item) { result[id] = value("Body", in: item) }
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - ICS occurrences
+
 func todaysOccurrences(_ events: [[Property]], dayStart: Date, dayEnd: Date) -> [Occurrence] {
     func first(_ event: [Property], _ name: String) -> Property? {
         event.first { $0.name == name }
@@ -559,11 +730,7 @@ func todaysOccurrences(_ events: [[Property]], dayStart: Date, dayEnd: Date) -> 
             }
         }
     }
-    return result.sorted {
-        if $0.allDay != $1.allDay { return $0.allDay }
-        if $0.start != $1.start { return $0.start < $1.start }
-        return $0.title < $1.title
-    }
+    return result
 }
 
 // MARK: - Output
@@ -576,15 +743,37 @@ if CommandLine.arguments.count > 1 {
     targetDay = parsed.date
 }
 
-let data = download(readSource())
-let lines = unfold(data)
-guard lines.contains(where: { $0.hasPrefix("BEGIN:VCALENDAR") || $0.hasPrefix("\u{FEFF}BEGIN:VCALENDAR") }) else {
-    fail("The link did not return an ICS calendar")
-}
-
 let dayStart = Calendar.current.startOfDay(for: targetDay)
 let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart)!
-let occurrences = todaysOccurrences(parseEvents(lines), dayStart: dayStart, dayEnd: dayEnd)
+
+func loadOccurrences(dayStart: Date, dayEnd: Date) -> [Occurrence] {
+    let settings = readSettings()
+    let override = ProcessInfo.processInfo.environment["ICS_URL"].flatMap { $0.isEmpty ? nil : $0 }
+    if override == nil, settings["EWS_URL"] != nil || settings["EWS_USER"] != nil {
+        guard let endpoint = settings["EWS_URL"], let user = settings["EWS_USER"] else {
+            fail("Set both EWS_URL and EWS_USER in \(configPath)")
+        }
+        do {
+            return try ExchangeCalendar(url: endpoint, user: user).occurrences(dayStart: dayStart, dayEnd: dayEnd)
+        } catch {
+            fail(error.localizedDescription)
+        }
+    }
+    guard let source = override ?? settings["CALENDAR_URL"] else {
+        fail("No calendar link. Add the line CALENDAR_URL=<link> to \(configPath)")
+    }
+    let lines = unfold(download(source))
+    guard lines.contains(where: { $0.hasPrefix("BEGIN:VCALENDAR") || $0.hasPrefix("\u{FEFF}BEGIN:VCALENDAR") }) else {
+        fail("The link did not return an ICS calendar")
+    }
+    return todaysOccurrences(parseEvents(lines), dayStart: dayStart, dayEnd: dayEnd)
+}
+
+let occurrences = loadOccurrences(dayStart: dayStart, dayEnd: dayEnd).sorted {
+    if $0.allDay != $1.allDay { return $0.allDay }
+    if $0.start != $1.start { return $0.start < $1.start }
+    return $0.title < $1.title
+}
 
 let titleFormatter = DateFormatter()
 titleFormatter.locale = Locale(identifier: "ru_RU")
